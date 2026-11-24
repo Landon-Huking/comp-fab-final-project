@@ -20,9 +20,6 @@ Notes:
 I'm not sure if that covers all cases. Also maybe we could also pass it through limited 
 dissolve because decimate looks like shit
 
-- Currently the plane position and normal passed to bisect_slice are in global coordinates 
-but with the UI it might be easier to use local
-
 - Not really sure what a good convention for switching between blender modes (i.e. OBJECT and EDIT)
 e.g. where to switch, should we force the user to switch so that it only works in one mode, should we
 return back to the mode the user was on when they called it... idk. So for now I just switch modes as 
@@ -78,6 +75,7 @@ class ObjectSplit(bpy.types.Operator):
         bpy.context.view_layer.objects.active = obj    
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.mesh.select_mode(type="VERT")
+        bpy.ops.mesh.select_all(action="DESELECT")
         bpy.ops.mesh.select_non_manifold()
         
         if bpy.context.edit_object.data.total_vert_sel > 0:
@@ -156,10 +154,6 @@ class ObjectSplit(bpy.types.Operator):
         bm_outer.free()
         bm_combined.free()
 
-        
-    def get_contact_face_pairs(self, obj):
-        pass
-    
                 
     def execute(self, context):
         
@@ -181,10 +175,10 @@ class ObjectSplit(bpy.types.Operator):
         # Conditional remeshing and applying modifiers
         self.prep_for_slicing(obj)
         
-        # Slice dat shit 
+        # Slice dat shit (seems to be local coordinates)
         self.bisect_slice(obj, (0, 0, 0), (1, 0, 0))
-        # self.bisect_slice(obj, (0, 0, 0), (0, 1, 0))
-        # self.bisect_slice(obj, (0, 0, 0), (0, 0, 1))
+        self.bisect_slice(obj, (0, 0, 0), (0, 1, 0))
+        self.bisect_slice(obj, (0, 0, 0), (0, 0, 1))
         
         # Separate into multiple parts
         bpy.ops.object.mode_set(mode="EDIT")
