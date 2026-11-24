@@ -31,7 +31,7 @@ needed
 Todo:
 - Boolean slicing
 - Connectivity graph
-- Separate into separate objects and place them on bed
+- Separate into separate objects and place them on bed  
 - Adding joints to connected faces
 - UI for everything 
 """
