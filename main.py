@@ -194,15 +194,34 @@ class ObjectSplit(bpy.types.Operator):
         return {'FINISHED'}
         
         
+def menu_func(self, context):
+    self.layout.operator(ObjectSplit.bl_idname)
+    
+addon_keymaps = []
         
         
 def register():
     bpy.utils.register_class(ObjectSplit)
+    
+    # register custom menu callback for our add on
+    bpy.types.VIEW3D_MT_object.append(menu_func) 
+    
+    # handle the keymap
+    wm = bpy.context.window_manager
+    km = wm.keyconfigs.addon.keymaps.new(name='Object Mode', space_type='EMPTY')
 
+    kmi = km.keymap_items.new(ObjectSplit.bl_idname, 'F', 'PRESS', ctrl=False, shift=False)
+
+    addon_keymaps.append((km, kmi))
 
 def unregister():
     bpy.utils.unregister_class(ObjectSplit)
-
+    bpy.types.VIEW3D_MT_object.remove(menu_func)
+    
+    # handle the keymap
+    for km, kmi in addon_keymaps:
+        km.keymap_items.remove(kmi)
+    addon_keymaps.clear()
 
 if __name__ == "__main__":
     register()
