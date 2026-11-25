@@ -1,0 +1,730 @@
+import bpy
+import math
+import mathutils
+
+# Placement settings
+
+# Pin diameter is calculated from the mating-face size
+# 0.05 means the diameter starts at 5% of the face's smaller dimension
+PIN_DIAMETER_RATIO = 0.05
+
+# Desired gap between neighboring pins as a fraction of pin diameter
+# 0.35 means the clear gap is 35% of the pin diameter
+PIN_SPACING_RATIO = 0.35
+
+# Edge margin as a fraction of the face's smaller dimension
+EDGE_MARGIN_RATIO = 0.02
+
+PIN_LENGTH = 6.0
+
+# Diametral clearance between each pin and its hole
+# A smaller value gives a closer fit
+HOLE_CLEARANCE = 0.10
+
+# Preserve approximately the previous hole diameter while
+# increasing the pin diameter to improve the fit
+HOLE_DIAMETER_BONUS = 0.30
+
+# Pin placement percentages: 2 columns across and 3 rows down
+# The positions are grouped closer to the center of the face
+X_POSITIONS = [0.35, 0.65]
+Y_POSITIONS = [0.30, 0.50, 0.70]
+
+# Amount the pin overlaps into its own part
+PIN_EMBED = 0.5
+
+# Boolean cutter extends only slightly beyond the target surface
+BOOLEAN_OVERLAP = 0.2
+
+# Face detection tolerance
+FACE_TOLERANCE = 0.5
+
+# Maximum fraction of target thickness occupied by a pin
+# This leaves at least 55% of the target thickness behind the hole
+MAX_TARGET_DEPTH_FRACTION = 0.45
+
+# Cylinder smoothness.
+CYLINDER_VERTICES = 48
+
+# convert from millimeters to blender units (a lil scuffed)
+
+MM_TO_BU = (0.001 / bpy.context.scene.unit_settings.scale_length)
+
+PIN_LENGTH *= MM_TO_BU
+HOLE_CLEARANCE *= MM_TO_BU
+HOLE_DIAMETER_BONUS *= MM_TO_BU
+PIN_EMBED *= MM_TO_BU
+BOOLEAN_OVERLAP *= MM_TO_BU
+FACE_TOLERANCE *= MM_TO_BU
+
+# checks
+
+if bpy.context.mode != 'OBJECT':
+    raise Exception("Switch to Object Mode before running the script.")
+
+selected = [obj for obj in bpy.context.selected_objects if obj.type == 'MESH']
+
+if len(selected) != 2:
+    raise Exception("Select exactly two mesh objects.")
+
+if PIN_DIAMETER_RATIO <= 0 or PIN_LENGTH <= 0:
+    raise Exception("Pin diameter ratio and pin length must be positive.")
+
+if PIN_SPACING_RATIO < 0 or EDGE_MARGIN_RATIO < 0:
+    raise Exception("Spacing and edge margin ratios cannot be negative.")
+
+if HOLE_CLEARANCE < 0:
+    raise Exception("Hole clearance cannot be negative.")
+
+# Update object transformations
+bpy.context.view_layer.update()
+
+# Helpers for geometry
+
+def world_normal(obj, poly):
+
+    normal_matrix = (obj.matrix_world.to_3x3().inverted().transposed())
+
+    return (normal_matrix @ poly.normal).normalized()
+
+
+def world_vertices(obj, poly):
+
+    return [obj.matrix_world @ obj.data.vertices[i].co for i in poly.vertices]
+
+
+def all_world_vertices(obj):
+
+    return [obj.matrix_world @ vertex.co for vertex in obj.data.vertices]
+
+
+def average_point(points):
+
+    result = mathutils.Vector((0, 0, 0))
+
+    for point in points:
+        result += point
+
+    return result / len(points)
+
+
+def convex_hull(points):
+    #Calculate a 2D convex hull using the monotonic chain algorithm
+
+    points = sorted(set((round(x, 8), round(y, 8)) for x, y in points))
+
+    if len(points) < 3:
+        raise Exception("A mating surface has insufficient vertices.")
+
+    def cross(o, a, b):
+
+        return ((a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]))
+
+    lower = []
+
+    for point in points:
+
+        while (len(lower) >= 2 and cross(lower[-2], lower[-1], point) <= 0):
+            lower.pop()
+
+        lower.append(point)
+
+    upper = []
+
+    for point in reversed(points):
+
+        while (len(upper) >= 2 and cross(upper[-2], upper[-1], point) <= 0):
+            upper.pop()
+
+        upper.append(point)
+
+    return lower[:-1] + upper[:-1]
+
+
+def polygon_area(polygon):
+
+    area = 0
+
+    for i in range(len(polygon)):
+
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % len(polygon)]
+
+        area += x1 * y2 - x2 * y1
+
+    return abs(area) / 2
+
+
+def make_face_coordinates(vertices, normal):
+    # Create a face coordinate system using the principal directions
+    # of the planar face. This avoids choosing a diagonal across a
+    # rectangular face as the grid direction.
+
+    origin = average_point(vertices)
+
+    # Start with a stable axis projected onto the face plane
+    world_x = mathutils.Vector((1, 0, 0))
+    world_y = mathutils.Vector((0, 1, 0))
+
+    if abs(normal.dot(world_x)) < 0.9:
+        provisional_x = world_x - normal * world_x.dot(normal)
+    else:
+        provisional_x = world_y - normal * world_y.dot(normal)
+
+    provisional_x.normalize()
+    provisional_y = normal.cross(provisional_x).normalized()
+
+    # Calculate the 2D covariance of the face vertices
+    projected_points = []
+
+    for vertex in vertices:
+        relative = vertex - origin
+        projected_points.append((relative.dot(provisional_x),relative.dot(provisional_y)))
+
+    mean_x = sum(point[0] for point in projected_points) / len(projected_points)
+    mean_y = sum(point[1] for point in projected_points) / len(projected_points)
+
+    covariance_xx = 0.0
+    covariance_yy = 0.0
+    covariance_xy = 0.0
+
+    for x, y in projected_points:
+        dx = x - mean_x
+        dy = y - mean_y
+        covariance_xx += dx * dx
+        covariance_yy += dy * dy
+        covariance_xy += dx * dy
+
+    # The major principal axis follows the longer face direction
+    angle = 0.5 * math.atan2(2.0 * covariance_xy, covariance_xx - covariance_yy)
+
+    axis_x = (provisional_x * math.cos(angle) + provisional_y * math.sin(angle)).normalized()
+
+    axis_y = normal.cross(axis_x).normalized()
+
+    projected = []
+
+    for vertex in vertices:
+        relative = vertex - origin
+        projected.append((relative.dot(axis_x), relative.dot(axis_y)))
+
+    hull = convex_hull(projected)
+
+    min_x = min(point[0] for point in hull)
+    max_x = max(point[0] for point in hull)
+    min_y = min(point[1] for point in hull)
+    max_y = max(point[1] for point in hull)
+
+    return (origin, axis_x, axis_y, hull, min_x, max_x, min_y, max_y)
+
+
+def point_in_polygon(x, y, polygon):
+
+    inside = False
+
+    j = len(polygon) - 1
+
+    for i in range(len(polygon)):
+
+        xi, yi = polygon[i]
+        xj, yj = polygon[j]
+
+        if (yi > y) != (yj > y):
+
+            intersection = ((xj - xi) * (y - yi) / (yj - yi) + xi)
+
+            if x < intersection:
+                inside = not inside
+
+        j = i
+
+    return inside
+
+
+def edge_distance(x, y, polygon):
+
+    minimum = float('inf')
+
+    for i in range(len(polygon)):
+
+        ax, ay = polygon[i]
+        bx, by = polygon[(i + 1) % len(polygon)]
+
+        dx = bx - ax
+        dy = by - ay
+
+        length_squared = dx * dx + dy * dy
+
+        if length_squared == 0:
+            continue
+
+        t = max(0, min(1, ((x - ax) * dx + (y - ay) * dy) / length_squared))
+
+        closest_x = ax + t * dx
+        closest_y = ay + t * dy
+
+        distance = math.sqrt((x - closest_x) ** 2 + (y - closest_y) ** 2)
+
+        minimum = min(minimum, distance)
+
+    return minimum
+
+
+# Find planar surfaces
+
+def find_planar_surfaces(obj):
+    # Combine polygons that share approximately the same
+    # world-space plane and normal.
+
+    # This prevents triangulated faces from being treated
+    # as separate tiny mating surfaces.
+
+    surfaces = []
+
+    for poly in obj.data.polygons:
+
+        normal = world_normal(obj, poly)
+        vertices = world_vertices(obj, poly)
+
+        if len(vertices) < 3:
+            continue
+
+        plane_offset = normal.dot(vertices[0])
+
+        matching_surface = None
+
+        for surface in surfaces:
+
+            if normal.dot(surface["normal"]) < 0.999:
+                continue
+
+            if abs(plane_offset - surface["plane_offset"]) > FACE_TOLERANCE:
+                continue
+
+            matching_surface = surface
+            break
+
+        if matching_surface is None:
+
+            matching_surface = {"normal": normal, "plane_offset": plane_offset, "vertices": []}
+
+            surfaces.append(matching_surface)
+
+        matching_surface["vertices"].extend(vertices)
+
+    # Remove duplicate vertices and calculate surface areas
+    valid_surfaces = []
+
+    for surface in surfaces:
+
+        unique = {}
+
+        for vertex in surface["vertices"]:
+
+            key = (round(vertex.x, 7), round(vertex.y, 7), round(vertex.z, 7))
+
+            unique[key] = vertex
+
+        vertices = list(unique.values())
+
+        if len(vertices) < 3:
+            continue
+
+        try:
+
+            coordinates = make_face_coordinates(vertices, surface["normal"])
+
+            hull = coordinates[3]
+            area = polygon_area(hull)
+
+            if area <= 0:
+                continue
+
+            surface["vertices"] = vertices
+            surface["area"] = area
+
+            valid_surfaces.append(surface)
+
+        except Exception:
+            continue
+
+    return valid_surfaces
+
+
+def find_mating_surfaces(obj_a, obj_b):
+    # Find the largest pair of opposing planar surfaces
+    # that occupy the same plane.
+
+    surfaces_a = find_planar_surfaces(obj_a)
+    surfaces_b = find_planar_surfaces(obj_b)
+
+    best_pair = None
+    best_score = -1
+
+    for surface_a in surfaces_a:
+
+        for surface_b in surfaces_b:
+
+            normal_a = surface_a["normal"]
+            normal_b = surface_b["normal"]
+
+            # Normals must point in opposite directions.
+            if normal_a.dot(normal_b) > -0.999:
+                continue
+
+            center_a = average_point(surface_a["vertices"])
+            center_b = average_point(surface_b["vertices"])
+
+            # Mating surfaces must occupy approximately
+            # the same plane.
+            plane_distance = abs((center_b - center_a).dot(normal_a))
+
+            if plane_distance > FACE_TOLERANCE:
+                continue
+
+            score = min(
+                surface_a["area"],
+                surface_b["area"]
+            )
+
+            if score > best_score:
+
+                best_score = score
+
+                best_pair = (surface_a, surface_b)
+
+    return best_pair
+
+
+# Create pins
+
+def create_cylinder(name, position, direction, radius, depth):
+
+    bpy.ops.mesh.primitive_cylinder_add(vertices=CYLINDER_VERTICES, radius=radius, depth=depth, location=position, rotation=direction.to_track_quat('Z', 'Y').to_euler())
+
+    obj = bpy.context.object
+    obj.name = name
+
+    return obj
+
+
+# Duplicates the original objects (maybe remove later, useful for a backup in case it fails)
+
+def duplicate_object(obj, suffix):
+
+    new_obj = obj.copy()
+    new_obj.data = obj.data.copy()
+
+    new_obj.name = obj.name + suffix
+
+    bpy.context.collection.objects.link(new_obj)
+
+    return new_obj
+
+
+# Find mating surfaces
+
+pair = find_mating_surfaces(selected[0], selected[1])
+
+if pair is None:
+
+    raise Exception("Could not find matching planar surfaces. " "Make sure the two mating faces are touching " "and facing each other.")
+
+surface_a, surface_b = pair
+
+# Determine the smaller surface
+
+if surface_a["area"] <= surface_b["area"]:
+
+    reference_original = selected[0]
+    target_original = selected[1]
+
+    reference_surface = surface_a
+    target_surface = surface_b
+
+else:
+
+    reference_original = selected[1]
+    target_original = selected[0]
+
+    reference_surface = surface_b
+    target_surface = surface_a
+
+pin_direction = reference_surface["normal"].normalized()
+
+reference_vertices = reference_surface["vertices"]
+target_vertices = target_surface["vertices"]
+
+# Calculate target thickness to prevent over-penetration
+
+target_plane_point = average_point(target_vertices)
+
+target_plane_coordinate = target_plane_point.dot(pin_direction)
+
+target_all_vertices = all_world_vertices(target_original)
+
+target_max_coordinate = max(
+    vertex.dot(pin_direction)
+    for vertex in target_all_vertices
+)
+
+target_thickness = (target_max_coordinate - target_plane_coordinate)
+
+if target_thickness <= 0:
+
+    raise Exception("Could not determine target part thickness. ""Check the mating face orientation.")
+
+# Limit the protruding pin length to the requested length
+# or 45% of target thickness, whichever is smaller
+actual_pin_length = min(PIN_LENGTH, target_thickness * MAX_TARGET_DEPTH_FRACTION)
+
+if actual_pin_length <= 0:
+
+    raise Exception("Calculated pin length is too small.")
+
+# The pin also needs a small overlap into its own part
+actual_embed = min(PIN_EMBED, actual_pin_length * 0.2)
+
+# Create coords on the face
+
+(origin, axis_x, axis_y, polygon, min_x, max_x, min_y, max_y) = make_face_coordinates(reference_vertices, pin_direction)
+
+width = max_x - min_x
+height = max_y - min_y
+
+if width <= 0 or height <= 0:
+
+    raise Exception("Invalid mating face dimensions.")
+
+# Calculate placement and size for pins
+
+base_positions = []
+
+for y_percent in Y_POSITIONS:
+
+    for x_percent in X_POSITIONS:
+
+        x = min_x + width * x_percent
+        y = min_y + height * y_percent
+
+        base_positions.append((x, y))
+
+# Use the smaller face dimension as the scale reference
+# This makes pin diameter and edge margin proportional
+# even when the mating face is rectangular
+face_scale = min(width, height)
+
+if face_scale <= 0:
+    raise Exception("Could not calculate a usable mating-face size.")
+
+edge_margin = face_scale * EDGE_MARGIN_RATIO
+desired_pin_diameter = face_scale * PIN_DIAMETER_RATIO
+
+# Calculate the center of the mating surface
+center_x = sum(point[0] for point in polygon) / len(polygon)
+center_y = sum(point[1] for point in polygon) / len(polygon)
+
+# Find a layout where all six pin centers remain inside the face
+# and retain the proportional edge margin
+valid_positions = None
+minimum_layout_edge_distance = 0.0
+nearest_pin_distance = 0.0
+shrink = 1.0
+
+for shrink_step in range(101):
+
+    shrink = 1.0 - shrink_step * 0.01
+
+    candidate_positions = []
+
+    for x, y in base_positions:
+
+        adjusted_x = center_x + ((x - center_x) * shrink)
+
+        adjusted_y = center_y + ((y - center_y) * shrink)
+
+        candidate_positions.append((adjusted_x, adjusted_y))
+
+    valid = True
+    candidate_edge_distances = []
+
+    # Check face boundaries using a proportional edge margin
+    for x, y in candidate_positions:
+
+        if not point_in_polygon(x, y, polygon):
+            valid = False
+            break
+
+        distance_to_edge = edge_distance(x, y, polygon)
+        candidate_edge_distances.append(distance_to_edge)
+
+        if distance_to_edge < edge_margin:
+            valid = False
+            break
+
+    if valid:
+
+        valid_positions = candidate_positions
+        minimum_layout_edge_distance = min(candidate_edge_distances)
+
+        # Find the closest pair of pin centers
+        nearest_pin_distance = float('inf')
+
+        for i in range(len(candidate_positions)):
+
+            for j in range(i + 1, len(candidate_positions)):
+
+                dx = (candidate_positions[i][0] - candidate_positions[j][0])
+
+                dy = (candidate_positions[i][1] - candidate_positions[j][1])
+
+                distance = math.sqrt(dx * dx + dy * dy)
+
+                nearest_pin_distance = min(nearest_pin_distance, distance)
+
+        break
+
+if valid_positions is None:
+    raise Exception("The mating face cannot accommodate the six-pin layout. ""The six pin centers do not fit inside the face with ""the proportional edge margin.")
+
+# Calculate the hole diameter using the previous sizing behavior,
+# then use a smaller clearance so the pins fill the holes better
+# This keeps the hole size approximately unchanged while increasing
+# the pin diameter
+requested_hole_diameter = (desired_pin_diameter + HOLE_DIAMETER_BONUS)
+
+# The hole itself must fit within the face edge margin and remain
+# separated from neighboring holes
+maximum_hole_diameter_from_edges = max(0.0, 2 * (minimum_layout_edge_distance - edge_margin))
+
+maximum_hole_diameter_from_spacing = (nearest_pin_distance / (1.0 + PIN_SPACING_RATIO))
+
+hole_diameter = min(requested_hole_diameter, maximum_hole_diameter_from_edges, maximum_hole_diameter_from_spacing)
+
+PIN_DIAMETER = hole_diameter - HOLE_CLEARANCE
+
+if PIN_DIAMETER <= 0 or hole_diameter <= 0:
+    raise Exception("The mating face is too small to provide a usable pin and hole fit. ""Check the face geometry and pin placement percentages.")
+
+# Actual center-to-center spacing requirement, based on hole diameter
+minimum_pin_spacing = (hole_diameter * (1.0 + PIN_SPACING_RATIO))
+
+# Convert the 2D positions to world coordinates
+pin_positions = []
+
+for x, y in valid_positions:
+
+    world_position = (origin + axis_x * x + axis_y * y)
+
+    pin_positions.append(world_position)
+
+# Create working copies
+
+reference_part = duplicate_object(reference_original, "_WITH_PINS")
+
+target_part = duplicate_object(target_original, "_WITH_HOLES")
+
+# Create six pins
+
+pins = []
+
+for i, position in enumerate(pin_positions):
+
+    # The pin starts slightly inside its own part
+    # and extends outward into the matching part
+    pin_depth = actual_pin_length + actual_embed
+
+    pin_center = (position + pin_direction * ((actual_pin_length - actual_embed) / 2))
+
+    pin = create_cylinder(name=f"Alignment_Pin_{i + 1}", position=pin_center, direction=pin_direction, radius=PIN_DIAMETER / 2, depth=pin_depth)
+
+    pins.append(pin)
+
+# Join the pins into the reference part
+bpy.ops.object.select_all(action='DESELECT')
+
+reference_part.select_set(True)
+
+for pin in pins:
+    pin.select_set(True)
+
+bpy.context.view_layer.objects.active = reference_part
+
+bpy.ops.object.join()
+
+# Create matching holes
+
+hole_radius = hole_diameter / 2
+
+# Determine the small offset between the mating planes
+reference_center = average_point(reference_vertices)
+target_center = average_point(target_vertices)
+
+gap = (target_center - reference_center).dot(pin_direction)
+
+hole_depth = (actual_pin_length + BOOLEAN_OVERLAP * 2)
+
+for i, position in enumerate(pin_positions):
+
+    target_position = (position + pin_direction * gap)
+
+    # Cutter begins slightly outside the target surface
+    # and extends into the target part
+    cutter_center = (target_position + pin_direction * (actual_pin_length / 2))
+
+    cutter = create_cylinder(name=f"Hole_Cutter_{i + 1}", position=cutter_center, direction=pin_direction, radius=hole_radius, depth=hole_depth)
+
+    bpy.ops.object.select_all(action='DESELECT')
+
+    target_part.select_set(True)
+
+    bpy.context.view_layer.objects.active = target_part
+
+    modifier = target_part.modifiers.new(name=f"Pin_Hole_{i + 1}", type='BOOLEAN')
+
+    modifier.operation = 'DIFFERENCE'
+    modifier.solver = 'EXACT'
+    modifier.object = cutter
+
+    bpy.ops.object.modifier_apply(modifier=modifier.name)
+
+    bpy.data.objects.remove(cutter, do_unlink=True)
+
+# Finishing steps
+
+bpy.ops.object.select_all(action='DESELECT')
+
+reference_part.select_set(True)
+target_part.select_set(True)
+
+bpy.context.view_layer.objects.active = reference_part
+
+# Results (shouldn't really matter just used for potential adjustments to pin hole size)
+
+print("ALIGNMENT SYSTEM CREATED")
+
+print("Pins created: 6")
+print("Pattern: 2 columns x 3 rows")
+
+print(f"Pin diameter: "f"{PIN_DIAMETER / MM_TO_BU:.2f} mm")
+
+print(f"Requested pin length: " f"{PIN_LENGTH / MM_TO_BU:.2f} mm")
+
+print(f"Actual protruding pin length: " f"{actual_pin_length / MM_TO_BU:.2f} mm")
+
+print(f"Target thickness: " f"{target_thickness / MM_TO_BU:.2f} mm")
+
+print(f"Target thickness remaining behind hole: " f"{(target_thickness - actual_pin_length) / MM_TO_BU:.2f} mm")
+
+print(f"Hole diameter: " f"{hole_diameter / MM_TO_BU:.2f} mm")
+
+print(f"Diametral pin clearance: " f"{(hole_diameter - PIN_DIAMETER) / MM_TO_BU:.2f} mm")
+
+print(f"Pin diameter / smaller face dimension: " f"{(PIN_DIAMETER / face_scale) * 100:.2f}%")
+
+print(f"Minimum pin center spacing: " f"{minimum_pin_spacing / MM_TO_BU:.2f} mm")
+
+print(f"Pin layout adjustment: " f"{(1.0 - shrink) * 100:.0f}% inward")
+
+print(f"Reference part: {reference_part.name}")
+print(f"Target part: {target_part.name}")
