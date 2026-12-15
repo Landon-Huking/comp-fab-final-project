@@ -5,9 +5,11 @@ bl_info = {
 }
 
 import math
+import struct
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import combinations
+from pathlib import Path, PureWindowsPath
 
 # The type warnings just shut intellisense up...
 import bpy      # type: ignore
@@ -29,6 +31,9 @@ Diameter, depth and fit tolerance are in millimeters. Starting sizes are calcula
 from the selected parts. Tolerance is hole diameter minus pin diameter.
 Pan, orbit or zoom to inspect the orange pins. Press Enter to apply or Esc to cancel.
 The command adds pins and matching holes directly to the selected parts.
+
+Select the finished parts and use File > Export > Selected Parts as STLs.
+Choose a folder to write one millimeter STL per mesh, centered independently.
 
 
 Notes:
@@ -1064,23 +1069,147 @@ class ObjectPlacePins(PreviewOperator, bpy.types.Operator):
         return {'FINISHED'}
 
 
+def write_part_stl(stream, obj, depsgraph, mm_per_unit, center_geometry):
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        mesh.calc_loop_triangles()
+        if not mesh.loop_triangles:
+            raise ValueError(f"{obj.name} has no triangles to export.")
+
+        # Apply world rotation, scale and shear. Omitting translation puts the pivot at zero.
+        linear = evaluated.matrix_world.to_3x3()
+        used = {loop.vertex_index for loop in mesh.loops}
+        vertices = {i: linear @ mesh.vertices[i].co for i in used}
+        origin = Vector((0, 0, 0))
+        if center_geometry:
+            for axis in range(3):
+                low = min(v[axis] for v in vertices.values())
+                high = max(v[axis] for v in vertices.values())
+                origin[axis] = (low + high) / 2
+        for vertex in vertices.values():
+            vertex -= origin
+            vertex *= mm_per_unit
+
+        stream.write(struct.pack("<80sI", b"Computational Fabrication - millimeters", len(mesh.loop_triangles)))
+        facet = struct.Struct("<12fH")
+        mirrored = linear.is_negative
+        for triangle in mesh.loop_triangles:
+            a, b, c = (vertices[i] for i in triangle.vertices)
+            if mirrored:
+                b, c = c, b
+            normal = (b - a).cross(c - a).normalized()
+            stream.write(facet.pack(*normal, *a, *b, *c, 0))
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def new_stl_file(directory, name, taken):
+    stem = bpy.path.clean_name(name).strip(" .") or "Part"
+    if PureWindowsPath(stem).is_reserved():
+        stem = "_" + stem
+    number = 1
+    while True:
+        filename = f"{stem}.stl" if number == 1 else f"{stem}_{number}.stl"
+        number += 1
+        if filename.casefold() in taken:
+            continue
+        path = directory / filename
+        try:
+            stream = path.open("xb")
+        except FileExistsError:
+            continue
+        taken.add(filename.casefold())
+        return path, stream
+
+
+def selected_export_meshes(context):
+    # The File menu and file browser do not always expose the viewport selection.
+    layer = context.view_layer
+    return [obj for obj in layer.objects if obj.type == 'MESH' and obj.select_get(view_layer=layer)]
+
+
+class ExportSelectedPartsSTL(bpy.types.Operator):
+    """Export each selected mesh to a separate STL in millimeters"""
+    bl_idname = "export_mesh.selected_parts_stl"
+    bl_label = "Export Selected Parts as STLs"
+
+    directory: bpy.props.StringProperty(name="Output Folder", subtype='DIR_PATH', options={'SKIP_SAVE'})
+    filter_folder: bpy.props.BoolProperty(default=True, options={'HIDDEN'})
+    origin: bpy.props.EnumProperty(
+        name="STL Origin",
+        items=[('BOUNDS', "Geometry Center", "Center the bounds of the exported triangles at zero"),
+               ('OBJECT', "Object Origin", "Place the object's existing pivot at zero")],
+        default='BOUNDS',
+    )
+
+    def draw(self, context):
+        self.layout.prop(self, "origin")
+
+    def invoke(self, context, event):
+        if not selected_export_meshes(context):
+            self.report({'ERROR'}, "Select at least one mesh to export.")
+            return {'CANCELLED'}
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        meshes = sorted(selected_export_meshes(context), key=lambda o: o.name)
+        if not meshes:
+            self.report({'ERROR'}, "Select at least one mesh to export.")
+            return {'CANCELLED'}
+        directory = Path(bpy.path.abspath(self.directory))
+        if not self.directory or not directory.is_dir():
+            self.report({'ERROR'}, "Choose an existing output folder.")
+            return {'CANCELLED'}
+
+        try:
+            for obj in meshes:
+                if obj.mode == 'EDIT':
+                    obj.update_from_editmode()
+            depsgraph = context.evaluated_depsgraph_get()
+            mm_per_unit = 1000 * context.scene.unit_settings.scale_length
+            taken = {entry.name.casefold() for entry in directory.iterdir()}
+            with ExitStack() as rollback:
+                for obj in meshes:
+                    path, stream = new_stl_file(directory, obj.name, taken)
+                    with stream:
+                        rollback.callback(path.unlink)
+                        write_part_stl(stream, obj, depsgraph, mm_per_unit, self.origin == 'BOUNDS')
+                rollback.pop_all()
+        except (OSError, ValueError, RuntimeError, OverflowError) as error:
+            self.report({'ERROR'}, f"STL export failed. {error}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Exported {len(meshes)} STL file(s) to {directory}")
+        return {'FINISHED'}
+
+
+def export_menu_func(self, context):
+    row = self.layout.row()
+    row.operator_context = 'INVOKE_DEFAULT'
+    row.operator(ExportSelectedPartsSTL.bl_idname, text="Selected Parts as STLs (.stl)")
+
+
 def menu_func(self, context):
     commands = self.layout.column()
     commands.operator_context = 'INVOKE_DEFAULT'
     commands.operator(ObjectSplit.bl_idname)
     commands.operator(ObjectPlacePins.bl_idname)
+    commands.operator(ExportSelectedPartsSTL.bl_idname)
 
 
 def register():
     unregister()
     menu = bpy.types.VIEW3D_MT_object
     with ExitStack() as cleanup:
-        for operator in (ObjectSplit, ObjectPlacePins):
+        for operator in (ObjectSplit, ObjectPlacePins, ExportSelectedPartsSTL):
             bpy.utils.register_class(operator)
             cleanup.callback(bpy.utils.unregister_class, operator)
 
         menu.append(menu_func)
         cleanup.callback(menu.remove, menu_func)
+        bpy.types.TOPBAR_MT_file_export.append(export_menu_func)
+        cleanup.callback(bpy.types.TOPBAR_MT_file_export.remove, export_menu_func)
         for handlers in (bpy.app.handlers.load_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
             handlers.append(close_previews)
             cleanup.callback(handlers.remove, close_previews)
