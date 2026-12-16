@@ -1,4 +1,4 @@
-# Mesh Splitter and Pin Joints
+# Print Model Separation - Blender Add-On
 
 **Tested on 64-bit Windows with Blender 2.91.0.** Blender is the only download. The script runs directly in Blender’s bundled Python 3.7.7 (built with Microsoft C/C++ 19.16). [Download Blender 2.91](https://download.blender.org/release/Blender2.91/)
 
