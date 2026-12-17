@@ -1,0 +1,25 @@
+schema_version = "1.0.0"
+
+id = "comp_fab_slicing"
+version = "1.0.0"
+name = "Computational Fabrication Model Slicing Project"
+tagline = "Slice meshes into printable parts with pins and CMA joints"
+maintainer = "Comp Fab Slicing Team"
+type = "add-on"
+
+blender_version_min = "5.0.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+platforms = ["windows-x64", "macos-arm64", "macos-x64", "linux-x64"]
+
+# scipy for cma/ (numpy ships with Blender). Blender installs the wheel matching the platform.
+wheels = [
+  "./.wheels/scipy-1.15.3-cp313-cp313-macosx_10_13_x86_64.whl",
+  "./.wheels/scipy-1.15.3-cp313-cp313-macosx_12_0_arm64.whl",
+  "./.wheels/scipy-1.15.3-cp313-cp313-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+  "./.wheels/scipy-1.15.3-cp313-cp313-win_amd64.whl",
+]
+
+[permissions]
+files = "Export STL files of the selected parts"

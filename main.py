@@ -1,9 +1,3 @@
-bl_info = {
-    "name": "Computational Fabrication Model Slicing Project",
-    "blender": (2, 80, 0),
-    "category": "Object",
-}
-
 import math
 import struct
 from contextlib import ExitStack, contextmanager
@@ -72,7 +66,10 @@ def prepared_split_mesh(context, source):
             cleanup.callback(bpy.data.objects.remove, evaluated_source, do_unlink=True)
             context.collection.objects.link(evaluated_source)
             remesh = evaluated_source.modifiers.new(name="remesh", type='REMESH')
-            remesh.voxel_size = 0.01
+            # Relative to the mesh's size (in its own space) so the resolution survives unit
+            # and scale changes; 0.01 on a default Suzanne (local diagonal ~3.77).
+            diagonal = (Vector(source.bound_box[6]) - Vector(source.bound_box[0])).length
+            remesh.voxel_size = max(diagonal, 1e-6) * (0.01 / 3.77)
             decimate = evaluated_source.modifiers.new(name="decimate", type='DECIMATE')
             decimate.ratio = 0.01
         depsgraph = context.evaluated_depsgraph_get()
@@ -348,9 +345,6 @@ def edit_part_mesh(obj):
 def add_cylinders(mesh, positions, direction, radius, depth, world_to_local):
     """Append parallel cylinders in the destination mesh's coordinates."""
     rotation = direction.to_track_quat('Z', 'Y').to_matrix().to_4x4()
-    # Blender 2.x named these radius parameters diameter1 and diameter2.
-    sizes = ({"diameter1": radius, "diameter2": radius}
-             if bpy.app.version < (3, 0, 0) else {"radius1": radius, "radius2": radius})
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
@@ -358,7 +352,7 @@ def add_cylinders(mesh, positions, direction, radius, depth, world_to_local):
             transform = world_to_local @ Matrix.Translation(center) @ rotation
             result = bmesh.ops.create_cone(
                 bm, cap_ends=True, segments=CYLINDER_VERTICES,
-                depth=depth, matrix=transform, **sizes,
+                depth=depth, matrix=transform, radius1=radius, radius2=radius,
             )
             if transform.is_negative:
                 faces = {face for vert in result["verts"] for face in vert.link_faces}
@@ -385,8 +379,7 @@ def cut_pin_holes(context, target, centers, direction, radius, depth):
         modifier = target.modifiers.new(name="Pin Holes", type='BOOLEAN')
         try:
             modifier.operation = 'DIFFERENCE'
-            if hasattr(modifier, "solver"):
-                modifier.solver = 'EXACT'
+            modifier.solver = 'EXACT'
             modifier.object = cutter
             context.view_layer.objects.active = target
             if 'FINISHED' not in bpy.ops.object.modifier_apply(modifier=modifier.name):
@@ -482,22 +475,12 @@ def pin_wireframe(placement, direction):
 
 @contextmanager
 def draw_through_meshes():
-    if hasattr(gpu, "state") and hasattr(gpu.state, "depth_test_get"):
-        previous = gpu.state.depth_test_get()
-        gpu.state.depth_test_set('NONE')
-        try:
-            yield
-        finally:
-            gpu.state.depth_test_set(previous)
-    else:
-        import bgl  # Older Blender versions expose depth testing through OpenGL.
-        previous = bgl.glIsEnabled(bgl.GL_DEPTH_TEST)
-        bgl.glDisable(bgl.GL_DEPTH_TEST)
-        try:
-            yield
-        finally:
-            if previous:
-                bgl.glEnable(bgl.GL_DEPTH_TEST)
+    previous = gpu.state.depth_test_get()
+    gpu.state.depth_test_set('NONE')
+    try:
+        yield
+    finally:
+        gpu.state.depth_test_set(previous)
 
 
 class FloatingControls:
@@ -559,16 +542,11 @@ class FloatingControls:
             return
         self.clamp_position()
         if self.quad is None:
-            name = 'UNIFORM_COLOR' if bpy.app.version >= (4, 0, 0) else '3D_UNIFORM_COLOR'
-            self.shader = gpu.shader.from_builtin(name)
+            self.shader = gpu.shader.from_builtin('UNIFORM_COLOR')
             self.quad = batch_for_shader(self.shader, 'TRIS',
                                          {"pos": [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]},
                                          indices=[(0, 1, 2), (0, 2, 3)])
-        size = max(9, round(13 * self.scale))
-        if bpy.app.version < (4, 0, 0):
-            blf.size(0, size, 72)
-        else:
-            blf.size(0, size)
+        blf.size(0, max(9, round(13 * self.scale)))
         blf.color(0, 0.96, 0.96, 0.96, 1)
         control = (0.14, 0.14, 0.14)
         accent = (0.08, 0.24, 0.43)
@@ -749,8 +727,7 @@ class WirePreview:
         if not self.wireframe:
             return
         if self.shader is None:
-            name = 'UNIFORM_COLOR' if bpy.app.version >= (4, 0, 0) else '3D_UNIFORM_COLOR'
-            self.shader = gpu.shader.from_builtin(name)
+            self.shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         if self.batch is None:
             coords, edges = self.wireframe
             self.batch = batch_for_shader(self.shader, 'LINES', {"pos": coords}, indices=edges)
